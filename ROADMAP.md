@@ -1,6 +1,6 @@
 # KESTREL-LSE — Roadmap
 
-**Goal:** Raspberry Pi 400 (Cortex-A72, ARMv8.0) par Windows 11 ki 25163 se **newer** build (24H2 / 26100+) boot karna.
+**Goal:** Raspberry Pi 400 (Cortex-A72, ARMv8.0) par Windows 11 **26H2** (latest) natively boot karna. No Hyper-V, no virtualization, no Linux. (Phase 0 sirf fallback/baseline hai.)
 
 **Blocker (confirmed):** Newer builds ARMv8.1 LSE atomics (`CAS`, `LDADD`, `SWP`...) use karti hain. Cortex-A72 me LSE nahi hai, to boot pe crash. WoR imager ka max build = 25163. Microsoft ki hardware requirement me `PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE` listed hai.
 
@@ -18,12 +18,19 @@
 - 25163 ke baad pehli build dhundo jahan boot fail hota hai (CI se multiple builds scan, Pi pe boot test).
 - Exit: "first LSE build" number + kaun si binaries badli.
 
-## Phase 3 — Approach choose (prototype)
-Teen candidates:
-- **A. Static binary rewrite** (offline): har LSE instruction ko LL/SC (`ldaxr/stlxr`) loop ke trampoline se replace. Teri `rtl8188eu-woa` wali static translation jaisa. Risks: size mismatch (trampoline chahiye), PatchGuard, code integrity/signing.
-- **B. EL2 shim / mini-hypervisor in UEFI**: Windows ko EL1 guest ki tarah chalao, UNDEF emulate karo. Challenge: EL1 UNDEF seedha EL2 nahi aata; vector page ko stage-2 XN karke trap karna padega (slow). Lazy patching (LSE-Emu jaisa) se speed milegi.
-- **C. Hybrid**: static rewrite for kernel+hot paths, EL2 trap as safety net for baaki.
-- Exit: ek approach pe decision + PoC (ek chhoti binary pe).
+## Phase 3 — Approach (DECIDED 2026-12-15)
+**Constraint (user):** target = Win11 26H2, fully native. No Hyper-V, no virtualization/EL2 hypervisor, no Linux/VM/emulator layer.
+
+**Decision: static offline binary rewrite (approach A) only.** EL2 shim and hybrid options dropped (virtualization).
+- Har LSE instruction (`CAS*`, `LD<op>*`, `SWP*`, `ST<op>*`, `CASP`) ko `b stub` se replace; stub me `ldaxr/stlxr` retry loop, phir `b` wapas next instruction pe. Per-site stub, nayi executable section me (±128 MiB branch range ke andar).
+- Design challenges (PoC me solve karne hain):
+  - Scratch register: stxr status + temp chahiye. Liveness analysis ya instruction ke apne registers reuse; stack spill risky (ARM64 Windows red zone, interrupt context).
+  - Memory-order semantics (A/L/AL variants) sahi LL/SC combo se.
+  - Section add: PE headers, checksum, relocations, CFG/XFG metadata, unwind info.
+  - Signing: patched ntoskrnl/hal/drivers ka signature/hash catalog mismatch. UEFI hamare control me hai (Secure Boot off), baaki bypass Phase 4 me (test-signing / integrity checks).
+  - PatchGuard: static patch kernel image ko hi badalta hai, runtime me nahi, par check karna hai.
+  - Servicing: Windows Update/CU patched files overwrite karega, isliye re-patch pipeline chahiye.
+- Exit: ek chhoti binary pe PoC (patched ko Pi 4 pe ya test harness me verify), phir ntoskrnl.
 
 ## Phase 4 — Kernel boot
 - ntoskrnl + hal + boot-critical drivers patch, WinPE / `winload` tak boot, phir desktop.
