@@ -1,0 +1,188 @@
+name: Phase 1 — static LSE audit (OP-IRONBRIDGE-V81)
+
+# Downloads a stock, unmodified Windows 11 ARM64 ISO via UUP dump, extracts
+# the boot/kernel binaries, and runs ironbridge-audit against them to find
+# every ARMv8.1 LSE atomic instruction — the hard blocker for Cortex-A72
+# (Raspberry Pi 400). Nothing is patched or executed; this is read-only
+# static analysis, and no file leaves this workflow except the JSON/MD
+# report (the ISO/WIM/binaries themselves are never committed or uploaded).
+
+on:
+  workflow_dispatch:
+    inputs:
+      uup_search:
+        description: 'UUP dump search string (release name / build)'
+        required: true
+        default: '25H2 arm64'
+      edition:
+        description: 'Windows edition to pull from the ESD'
+        required: true
+        default: 'professional'
+      lang:
+        description: 'Language pack'
+        required: true
+        default: 'en-us'
+      uup_id_override:
+        description: 'Optional: exact UUP dump build UUID (skips search if set)'
+        required: false
+        default: ''
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system deps (wimlib, 7z, aria2, jq)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            wimtools p7zip-full aria2 jq genisoimage cabextract
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve UUP dump build id
+        id: resolve
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.uup_id_override }}" ]; then
+            echo "id=${{ inputs.uup_id_override }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          search="${{ inputs.uup_search }}"
+          echo "Searching UUP dump for: $search"
+          resp="$(curl -fsSL "https://api.uupdump.net/listid.php?search=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$search")&sortByDate=1")"
+          echo "$resp" > listid.json
+          cat listid.json | jq .
+          # Prefer an arm64 build, newest first (API already sorts by date desc)
+          id="$(jq -r '.response.builds | to_entries[] | select(.value.arch=="arm64") | .key' listid.json | head -n1)"
+          if [ -z "$id" ] || [ "$id" = "null" ]; then
+            echo "::error::No arm64 build found for search '$search'. Inspect listid.json above and re-run with uup_id_override set." >&2
+            exit 1
+          fi
+          title="$(jq -r --arg id "$id" '.response.builds[$id].title' listid.json)"
+          echo "Resolved: $id ($title)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch UUP dump Linux download package
+        run: |
+          set -euo pipefail
+          id="${{ steps.resolve.outputs.id }}"
+          lang="${{ inputs.lang }}"
+          edition="${{ inputs.edition }}"
+          url="https://uupdump.net/get.php?id=${id}&pack=${lang}&edition=${edition}&autodl=2&updates=1"
+          echo "Fetching package: $url"
+          curl -fsSL -o uup-package.zip "$url"
+          file uup-package.zip
+          mkdir -p uup-package
+          unzip -o uup-package.zip -d uup-package
+          ls -la uup-package
+
+      - name: Download + convert ESD -> install media (uup_download_linux.sh)
+        run: |
+          set -euo pipefail
+          cd uup-package
+          chmod +x uup_download_linux.sh
+          # Script is interactive in places (confirms the list of updates);
+          # feed it blank/yes answers so it runs unattended.
+          yes "" | ./uup_download_linux.sh || {
+            echo "::warning::uup_download_linux.sh exited non-zero; checking what it produced before giving up"
+          }
+          ls -la
+
+      - name: Locate ISO or raw install media and extract target binaries
+        run: |
+          set -euo pipefail
+          mkdir -p extracted iso_mount
+          iso="$(find uup-package -maxdepth 1 -iname '*.iso' | head -n1 || true)"
+          if [ -n "$iso" ]; then
+            echo "Found ISO: $iso"
+            7z x -y -o"iso_mount" "$iso" > /dev/null
+          else
+            echo "No ISO produced; looking for a raw sources/ tree instead"
+            srcdir="$(find uup-package -maxdepth 2 -type d -iname sources | head -n1 || true)"
+            if [ -z "$srcdir" ]; then
+              echo "::error::Neither an ISO nor a sources/ directory was produced by uup_download_linux.sh. Dumping uup-package tree for debugging:"
+              find uup-package -maxdepth 3
+              exit 1
+            fi
+            mkdir -p iso_mount/sources
+            cp -a "$srcdir"/. iso_mount/sources/
+          fi
+
+          find iso_mount -maxdepth 2
+
+          wim="$(find iso_mount -iname 'install.wim' -o -iname 'install.esd' | head -n1)"
+          if [ -z "$wim" ]; then
+            echo "::error::No install.wim/install.esd found under iso_mount"
+            find iso_mount
+            exit 1
+          fi
+          echo "Using install image: $wim"
+          wimlib-imagex info "$wim" | tee wim-info.txt
+
+          idx="$(awk '/^Index:/{i=$2} /^Name:/{n=$0} /^Index:/ && n ~ /Professional/ {print i}' wim-info.txt | tail -n1)"
+          if [ -z "$idx" ]; then
+            idx="$(wimlib-imagex info "$wim" | awk '/^Index:/{print $2; exit}')"
+            echo "::warning::Could not find a 'Professional' image by name; defaulting to index $idx"
+          fi
+          echo "Extracting from image index: $idx"
+
+          wimlib-imagex extract "$wim" "$idx" \
+            "Windows/System32/ntoskrnl.exe" \
+            "Windows/System32/hal.dll" \
+            "Windows/System32/ntdll.dll" \
+            "Windows/System32/winload.efi" \
+            --dest-dir=extracted || {
+              echo "::warning::wimlib-imagex extract reported errors (case-sensitivity / missing files); continuing with whatever was extracted"
+            }
+
+          bootmgr="$(find iso_mount -iname 'bootaa64.efi' -o -iname 'bootmgfw.efi' | head -n1 || true)"
+          if [ -n "$bootmgr" ]; then
+            cp "$bootmgr" "extracted/$(basename "$bootmgr")"
+          else
+            echo "::warning::bootaa64.efi/bootmgfw.efi not found outside install.wim"
+          fi
+
+          echo "Extracted files:"
+          find extracted -type f -exec ls -la {} \;
+
+      - name: Build ironbridge-audit
+        run: |
+          cd tools/ironbridge-audit
+          cargo build --release
+
+      - name: Run static audit
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          files="$(find extracted -type f)"
+          if [ -z "$files" ]; then
+            echo "::error::No binaries were extracted — nothing to audit."
+            exit 1
+          fi
+          ./tools/ironbridge-audit/target/release/ironbridge-audit \
+            $files \
+            --json-out reports/phase1-lse-audit.json \
+            --md-out reports/phase1-lse-audit.md
+          echo "## Target build" >> reports/phase1-lse-audit.md
+          echo "- UUP dump id: ${{ steps.resolve.outputs.id }}" >> reports/phase1-lse-audit.md
+          echo "- Title: ${{ steps.resolve.outputs.title }}" >> reports/phase1-lse-audit.md
+          cat reports/phase1-lse-audit.md
+
+      - name: Free disk before upload (drop multi-GB intermediates)
+        if: always()
+        run: |
+          rm -rf uup-package iso_mount || true
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase1-lse-audit-report
+          path: reports/
+          retention-days: 30
