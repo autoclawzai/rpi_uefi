@@ -56,14 +56,18 @@ jobs:
           echo "Searching UUP dump for: $search"
           resp="$(curl -fsSL "https://api.uupdump.net/listid.php?search=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$search")&sortByDate=1")"
           echo "$resp" > listid.json
-          cat listid.json | jq .
-          # Prefer an arm64 build, newest first (API already sorts by date desc)
-          id="$(jq -r '.response.builds | to_entries[] | select(.value.arch=="arm64") | .key' listid.json | head -n1)"
+          jq . listid.json
+          # NOTE: the object keys under .response.builds are just array
+          # indices, NOT the build id — the real id is .value.uuid.
+          # Pick the newest arm64 entry (by .created) in one jq expression
+          # so there's no pipe into head (that trips `set -o pipefail` via
+          # SIGPIPE on a long stream).
+          id="$(jq -r '[.response.builds[] | select(.arch=="arm64")] | sort_by(.created) | reverse | (.[0].uuid // empty)' listid.json)"
           if [ -z "$id" ] || [ "$id" = "null" ]; then
             echo "::error::No arm64 build found for search '$search'. Inspect listid.json above and re-run with uup_id_override set." >&2
             exit 1
           fi
-          title="$(jq -r --arg id "$id" '.response.builds[$id].title' listid.json)"
+          title="$(jq -r '[.response.builds[] | select(.arch=="arm64")] | sort_by(.created) | reverse | .[0].title' listid.json)"
           echo "Resolved: $id ($title)"
           echo "id=$id" >> "$GITHUB_OUTPUT"
           echo "title=$title" >> "$GITHUB_OUTPUT"
@@ -125,7 +129,7 @@ jobs:
           echo "Using install image: $wim"
           wimlib-imagex info "$wim" | tee wim-info.txt
 
-          idx="$(awk '/^Index:/{i=$2} /^Name:/{n=$0} /^Index:/ && n ~ /Professional/ {print i}' wim-info.txt | tail -n1)"
+          idx="$(awk '/^Index:/{i=$2} /^Name:/{ if ($0 ~ /[Pp]ro(fessional)?[[:space:]]*$/) print i }' wim-info.txt | tail -n1)"
           if [ -z "$idx" ]; then
             idx="$(wimlib-imagex info "$wim" | awk '/^Index:/{print $2; exit}')"
             echo "::warning::Could not find a 'Professional' image by name; defaulting to index $idx"
