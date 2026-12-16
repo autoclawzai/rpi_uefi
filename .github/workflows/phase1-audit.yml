@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
-            wimtools p7zip-full aria2 jq genisoimage cabextract
+            wimtools p7zip-full aria2 jq genisoimage cabextract chntpw
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -91,9 +91,19 @@ jobs:
           set -euo pipefail
           cd uup-package
           chmod +x uup_download_linux.sh
+          echo "::group::readme.unix.md"
+          cat readme.unix.md || true
+          echo "::endgroup::"
+          echo "::group::uup_download_linux.sh"
+          cat uup_download_linux.sh
+          echo "::endgroup::"
+          echo "::group::ConvertConfig.ini"
+          cat ConvertConfig.ini || true
+          echo "::endgroup::"
           # Script is interactive in places (confirms the list of updates);
-          # feed it blank/yes answers so it runs unattended.
-          yes "" | ./uup_download_linux.sh || {
+          # feed it plenty of "y" answers so it runs unattended regardless
+          # of which prompt it's on.
+          yes y | ./uup_download_linux.sh || {
             echo "::warning::uup_download_linux.sh exited non-zero; checking what it produced before giving up"
           }
           ls -la
