@@ -94,12 +94,22 @@ fn scan_file(path: &PathBuf, max_samples: usize) -> Result<FileReport> {
 
     let image_base = pe.image_base as u64;
 
-    let cs = Capstone::new()
+    let mut cs = Capstone::new()
         .arm64()
         .mode(arch::arm64::ArchMode::Arm)
         .detail(false)
         .build()
         .context("building capstone AArch64 disassembler")?;
+    // Without this, capstone HALTS the whole disassembly (silently, with
+    // Ok() and no error) on the first 4-byte word it can't decode — and
+    // modern Windows ARM64 code is full of opcodes older capstone/libopcode
+    // builds don't know yet (PAC: PACIASP/AUTIASP, BTI, MOPS, etc.). That
+    // was the bug behind the first run's implausibly tiny instruction
+    // counts (a few hundred/thousand out of multi-MB binaries). Skipping
+    // unknown words as data and resyncing on the next 4-byte boundary lets
+    // us walk the whole section.
+    cs.set_skipdata(true)
+        .context("enabling capstone skipdata mode")?;
 
     let mut by_mnemonic: BTreeMap<String, MnemonicHit> = BTreeMap::new();
     let mut total_instructions_decoded: u64 = 0;
